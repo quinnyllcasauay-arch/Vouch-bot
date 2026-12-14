@@ -41,9 +41,7 @@ def get_rating(guild_id):
             (guild_id,)
         ).fetchone()
 
-    count = result[0] or 0
-    average = result[1] or 0
-    return count, average
+    return result[0] or 0, result[1] or 0
 
 
 def get_forum(guild_id):
@@ -70,7 +68,7 @@ class VouchModal(discord.ui.Modal, title="Leave a Vouch"):
         max_length=1000
     )
 
-    async def on_submit(self, interaction: discord.Interaction):
+    async def on_submit(self, interaction):
         await interaction.response.send_message(
             "Choose your star rating:",
             view=RatingView(
@@ -94,14 +92,13 @@ class RatingView(discord.ui.View):
         for stars in range(1, 6):
             button = discord.ui.Button(
                 label=f"{stars} ⭐",
-                style=discord.ButtonStyle.primary,
-                custom_id=f"rating_{stars}"
+                style=discord.ButtonStyle.primary
             )
             button.callback = self.make_callback(stars)
             self.add_item(button)
 
     def make_callback(self, stars):
-        async def callback(interaction: discord.Interaction):
+        async def callback(interaction):
             if interaction.user.id != self.user_id:
                 return await interaction.response.send_message(
                     "This rating menu isn't yours.",
@@ -113,7 +110,7 @@ class RatingView(discord.ui.View):
 
             if not isinstance(forum, discord.ForumChannel):
                 return await interaction.response.send_message(
-                    "The vouch forum isn't configured. Ask an admin to run /setup_vouch.",
+                    "Vouch forum not configured. Ask an admin to run /setup_vouch.",
                     ephemeral=True
                 )
 
@@ -121,6 +118,7 @@ class RatingView(discord.ui.View):
 
             try:
                 count, average = get_rating(self.guild_id)
+                new_average = ((average * count) + stars) / (count + 1)
 
                 embed = discord.Embed(
                     title="New Vouch",
@@ -148,8 +146,7 @@ class RatingView(discord.ui.View):
                 )
                 embed.add_field(
                     name="Server Rating",
-                    value=f"⭐ {((average * count + stars) / (count + 1)):.2f}/5\n"
-                          f"Total Vouches: {count + 1}",
+                    value=f"⭐ {new_average:.2f}/5\nTotal Vouches: {count + 1}",
                     inline=False
                 )
 
@@ -167,15 +164,13 @@ class RatingView(discord.ui.View):
                 new_count, new_average = get_rating(self.guild_id)
 
                 try:
-                    await forum.edit(
-                        name=f"⭐・vouches ({new_count})"
-                    )
+                    await forum.edit(name=f"⭐・vouches ({new_count})")
                 except discord.HTTPException:
                     pass
 
                 await interaction.followup.send(
-                    f"Your vouch was posted! ⭐\n"
-                    f"Server rating: {new_average:.2f}/5\n"
+                    f"Your vouch was posted!\n"
+                    f"⭐ Server rating: {new_average:.2f}/5\n"
                     f"Total vouches: {new_count}",
                     ephemeral=True
                 )
@@ -184,7 +179,7 @@ class RatingView(discord.ui.View):
 
             except discord.HTTPException:
                 await interaction.followup.send(
-                    "I couldn't post your vouch. Please check my forum permissions.",
+                    "I couldn't post your vouch. Check my forum permissions.",
                     ephemeral=True
                 )
 
@@ -201,11 +196,7 @@ class VouchPanel(discord.ui.View):
         emoji="⭐",
         custom_id="leave_vouch_button"
     )
-    async def leave_vouch(
-        self,
-        interaction: discord.Interaction,
-        button: discord.ui.Button
-    ):
+    async def leave_vouch(self, interaction, button):
         if not interaction.guild:
             return await interaction.response.send_message(
                 "This can only be used in a server.",
@@ -226,10 +217,6 @@ class VouchPanel(discord.ui.View):
     description="Set up the vouch and review panel."
 )
 @app_commands.checks.has_permissions(manage_guild=True)
-@app_commands.describe(
-    panel_channel="Channel where the vouch button will appear",
-    forum_channel="Forum channel where reviews will be posted"
-)
 async def setup_vouch(
     interaction: discord.Interaction,
     panel_channel: discord.TextChannel,
@@ -247,7 +234,7 @@ async def setup_vouch(
         title="Vouches & Reviews",
         description=(
             "Purchased something or used a service?\n"
-            "Click the button below to leave your review and rating!"
+            "Click below to leave your review and rating!"
         ),
         color=discord.Color.gold()
     )
@@ -265,23 +252,44 @@ async def setup_vouch(
     try:
         await panel_channel.send(embed=embed, view=VouchPanel())
         await interaction.response.send_message(
-            "Vouch panel successfully created!",
+            "Vouch panel created successfully!",
             ephemeral=True
         )
     except discord.Forbidden:
         await interaction.response.send_message(
-            "I need permission to send messages and embed links in that channel.",
+            "I need permission to send messages and embed links.",
             ephemeral=True
         )
 
 
-@setup_vouch.error
-async def setup_vouch_error(interaction, error):
-    if isinstance(error, app_commands.MissingPermissions):
-        await interaction.response.send_message(
-            "You need Manage Server permission to use this command.",
-            ephemeral=True
+@bot.tree.command(
+    name="reset_vouches",
+    description="Reset this server's vouch count and average."
+)
+@app_commands.checks.has_permissions(administrator=True)
+async def reset_vouches(interaction: discord.Interaction):
+    guild_id = interaction.guild.id
+
+    with db() as conn:
+        conn.execute(
+            "DELETE FROM vouches WHERE guild_id = ?",
+            (guild_id,)
         )
+
+    forum_id = get_forum(guild_id)
+    forum = interaction.guild.get_channel(forum_id) if forum_id else None
+
+    if isinstance(forum, discord.ForumChannel):
+        try:
+            await forum.edit(name="⭐・vouches (0)")
+        except discord.HTTPException:
+            pass
+
+    await interaction.response.send_message(
+        "Vouch count and average rating have been reset for this server. "
+        "Old forum posts were not deleted.",
+        ephemeral=True
+    )
 
 
 @bot.event
