@@ -1,216 +1,309 @@
+
 import os
 import sqlite3
-import logging
-from pathlib import Path
-
 import discord
-from discord import app_commands
 from discord.ext import commands
+from discord import app_commands
 
 TOKEN = os.getenv("DISCORD_TOKEN")
-GUILD_ID = os.getenv("GUILD_ID")
-DB_PATH = Path(os.getenv("DB_PATH", "/data/vouches.db"))
-if not DB_PATH.parent.exists():
-    DB_PATH = Path("vouches.db")
+DB_PATH = os.getenv("DB_PATH", "vouches.db")
 
-logging.basicConfig(level=logging.INFO)
-log = logging.getLogger("qs-vouch-bot")
+intents = discord.Intents.default()
+bot = commands.Bot(command_prefix="!", intents=intents)
+
 
 def db():
-    con = sqlite3.connect(DB_PATH)
-    con.execute("""CREATE TABLE IF NOT EXISTS settings (
-        guild_id INTEGER PRIMARY KEY,
-        forum_id INTEGER NOT NULL,
-        panel_channel_id INTEGER NOT NULL,
-        count INTEGER NOT NULL DEFAULT 0
-    )""")
-    return con
+    return sqlite3.connect(DB_PATH)
 
-def get_settings(guild_id: int):
-    with db() as con:
-        return con.execute(
-            "SELECT forum_id, panel_channel_id, count FROM settings WHERE guild_id=?",
+
+def setup_database():
+    with db() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS settings (
+                guild_id INTEGER PRIMARY KEY,
+                forum_id INTEGER NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS vouches (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                rating INTEGER NOT NULL
+            )
+        """)
+
+
+def get_rating(guild_id):
+    with db() as conn:
+        result = conn.execute(
+            "SELECT COUNT(*), AVG(rating) FROM vouches WHERE guild_id = ?",
             (guild_id,)
         ).fetchone()
 
-def save_settings(guild_id: int, forum_id: int, panel_channel_id: int):
-    with db() as con:
-        con.execute(
-            """INSERT INTO settings(guild_id, forum_id, panel_channel_id, count)
-               VALUES(?,?,?,0)
-               ON CONFLICT(guild_id) DO UPDATE SET
-               forum_id=excluded.forum_id,
-               panel_channel_id=excluded.panel_channel_id""",
-            (guild_id, forum_id, panel_channel_id)
-        )
+    count = result[0] or 0
+    average = result[1] or 0
+    return count, average
 
-def increment_count(guild_id: int) -> int:
-    with db() as con:
-        con.execute("UPDATE settings SET count=count+1 WHERE guild_id=?", (guild_id,))
-        row = con.execute("SELECT count FROM settings WHERE guild_id=?", (guild_id,)).fetchone()
-        return row[0] if row else 0
 
-async def update_counter(bot: commands.Bot, guild: discord.Guild, count: int):
-    settings = get_settings(guild.id)
-    if not settings:
-        return
-    forum = guild.get_channel(settings[0])
-    if forum is None:
-        try:
-            forum = await bot.fetch_channel(settings[0])
-        except discord.HTTPException:
-            return
-    try:
-        await forum.edit(name=f"⭐️・vouches ({count})")
-    except discord.HTTPException as exc:
-        log.warning("Could not update forum channel name: %s", exc)
+def get_forum(guild_id):
+    with db() as conn:
+        result = conn.execute(
+            "SELECT forum_id FROM settings WHERE guild_id = ?",
+            (guild_id,)
+        ).fetchone()
+
+    return result[0] if result else None
+
 
 class VouchModal(discord.ui.Modal, title="Leave a Vouch"):
     product = discord.ui.TextInput(
-        label="Product purchased",
-        placeholder="What did you purchase from Q's Shop?",
+        label="Product / Service",
+        placeholder="What did you purchase?",
         max_length=100
     )
-    description = discord.ui.TextInput(
-        label="Description / Review",
-        placeholder="Tell us about your purchase experience...",
+
+    review = discord.ui.TextInput(
+        label="Your Review",
+        placeholder="Write your experience...",
         style=discord.TextStyle.paragraph,
         max_length=1000
     )
 
     async def on_submit(self, interaction: discord.Interaction):
-        if not interaction.guild:
-            return await interaction.response.send_message(
-                "Please submit your vouch inside Q's Shop.", ephemeral=True
-            )
-        settings = get_settings(interaction.guild.id)
-        if not settings:
-            return await interaction.response.send_message(
-                "The vouch system hasn't been set up yet. Please contact a moderator.",
-                ephemeral=True
-            )
-        forum = interaction.guild.get_channel(settings[0])
-        if not isinstance(forum, discord.ForumChannel):
-            return await interaction.response.send_message(
-                "The configured vouch channel is not a forum channel. Please contact a moderator.",
-                ephemeral=True
-            )
-
-        embed = discord.Embed(
-            title="⭐ Vouch",
-            color=discord.Color.blurple()
+        await interaction.response.send_message(
+            "Choose your star rating:",
+            view=RatingView(
+                interaction.guild_id,
+                interaction.user.id,
+                str(self.product),
+                str(self.review)
+            ),
+            ephemeral=True
         )
-        embed.add_field(name="Product Purchased", value=str(self.product), inline=False)
-        embed.add_field(name="Description", value=str(self.description), inline=False)
-        embed.add_field(name="Customer", value=f"{interaction.user.mention}\n`{interaction.user}`", inline=False)
-        embed.set_footer(text=f"User ID: {interaction.user.id}")
 
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        try:
-            thread, message = await forum.create_thread(
-                name="⭐ Vouch",
-                embed=embed,
-                reason=f"Vouch submitted by {interaction.user}"
-            )
-            count = increment_count(interaction.guild.id)
-            await update_counter(interaction.client, interaction.guild, count)
-            await interaction.followup.send(
-                "✅ Your vouch has been submitted to Q's Shop. Thank you!",
-                ephemeral=True
-            )
-        except discord.HTTPException as exc:
-            log.exception("Vouch submission failed")
-            await interaction.followup.send(
-                "Sorry, I couldn't publish your vouch. Please contact a moderator.",
-                ephemeral=True
-            )
 
-class VouchView(discord.ui.View):
+class RatingView(discord.ui.View):
+    def __init__(self, guild_id, user_id, product, review):
+        super().__init__(timeout=300)
+        self.guild_id = guild_id
+        self.user_id = user_id
+        self.product = product
+        self.review = review
+
+        for stars in range(1, 6):
+            button = discord.ui.Button(
+                label=f"{stars} ⭐",
+                style=discord.ButtonStyle.primary,
+                custom_id=f"rating_{stars}"
+            )
+            button.callback = self.make_callback(stars)
+            self.add_item(button)
+
+    def make_callback(self, stars):
+        async def callback(interaction: discord.Interaction):
+            if interaction.user.id != self.user_id:
+                return await interaction.response.send_message(
+                    "This rating menu isn't yours.",
+                    ephemeral=True
+                )
+
+            forum_id = get_forum(self.guild_id)
+            forum = interaction.guild.get_channel(forum_id) if forum_id else None
+
+            if not isinstance(forum, discord.ForumChannel):
+                return await interaction.response.send_message(
+                    "The vouch forum isn't configured. Ask an admin to run /setup_vouch.",
+                    ephemeral=True
+                )
+
+            await interaction.response.defer(ephemeral=True)
+
+            try:
+                count, average = get_rating(self.guild_id)
+
+                embed = discord.Embed(
+                    title="New Vouch",
+                    color=discord.Color.gold()
+                )
+                embed.add_field(
+                    name="Product / Service",
+                    value=self.product,
+                    inline=False
+                )
+                embed.add_field(
+                    name="Review",
+                    value=self.review,
+                    inline=False
+                )
+                embed.add_field(
+                    name="Rating",
+                    value="⭐" * stars + f" ({stars}/5)",
+                    inline=False
+                )
+                embed.add_field(
+                    name="Customer",
+                    value=interaction.user.mention,
+                    inline=False
+                )
+                embed.add_field(
+                    name="Server Rating",
+                    value=f"⭐ {((average * count + stars) / (count + 1)):.2f}/5\n"
+                          f"Total Vouches: {count + 1}",
+                    inline=False
+                )
+
+                await forum.create_thread(
+                    name=f"{self.product[:80]} - {stars} stars",
+                    embed=embed
+                )
+
+                with db() as conn:
+                    conn.execute(
+                        "INSERT INTO vouches (guild_id, user_id, rating) VALUES (?, ?, ?)",
+                        (self.guild_id, self.user_id, stars)
+                    )
+
+                new_count, new_average = get_rating(self.guild_id)
+
+                try:
+                    await forum.edit(
+                        name=f"⭐・vouches ({new_count})"
+                    )
+                except discord.HTTPException:
+                    pass
+
+                await interaction.followup.send(
+                    f"Your vouch was posted! ⭐\n"
+                    f"Server rating: {new_average:.2f}/5\n"
+                    f"Total vouches: {new_count}",
+                    ephemeral=True
+                )
+
+                self.stop()
+
+            except discord.HTTPException:
+                await interaction.followup.send(
+                    "I couldn't post your vouch. Please check my forum permissions.",
+                    ephemeral=True
+                )
+
+        return callback
+
+
+class VouchPanel(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
     @discord.ui.button(
         label="Leave a Vouch",
+        style=discord.ButtonStyle.success,
         emoji="⭐",
-        style=discord.ButtonStyle.primary,
-        custom_id="qs_shop:leave_vouch"
+        custom_id="leave_vouch_button"
     )
-    async def leave_vouch(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def leave_vouch(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button
+    ):
+        if not interaction.guild:
+            return await interaction.response.send_message(
+                "This can only be used in a server.",
+                ephemeral=True
+            )
+
+        if not get_forum(interaction.guild.id):
+            return await interaction.response.send_message(
+                "Vouches haven't been set up yet.",
+                ephemeral=True
+            )
+
         await interaction.response.send_modal(VouchModal())
 
-class VouchBot(commands.Bot):
-    async def setup_hook(self):
-        self.add_view(VouchView())
-        if GUILD_ID:
-            guild = discord.Object(id=int(GUILD_ID))
-            self.tree.copy_global_to(guild=guild)
-            synced = await self.tree.sync(guild=guild)
-            log.info("Synced %s command(s) to guild %s", len(synced), GUILD_ID)
-        else:
-            synced = await self.tree.sync()
-            log.info("Synced %s global command(s)", len(synced))
 
-intents = discord.Intents.default()
-bot = VouchBot(command_prefix="!", intents=intents)
-
-@bot.event
-async def on_ready():
-    log.info("Logged in as %s", bot.user)
-
-@bot.tree.command(name="setup_vouch", description="Set up Q's Shop vouch panel and forum counter.")
+@bot.tree.command(
+    name="setup_vouch",
+    description="Set up the vouch and review panel."
+)
 @app_commands.checks.has_permissions(manage_guild=True)
 @app_commands.describe(
-    panel_channel="Text channel where the Leave a Vouch button should appear",
-    forum_channel="Forum channel where submitted vouches should be posted"
+    panel_channel="Channel where the vouch button will appear",
+    forum_channel="Forum channel where reviews will be posted"
 )
 async def setup_vouch(
     interaction: discord.Interaction,
     panel_channel: discord.TextChannel,
     forum_channel: discord.ForumChannel
 ):
-    if not interaction.guild:
-        return await interaction.response.send_message("Use this command in your server.", ephemeral=True)
+    with db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (guild_id, forum_id) VALUES (?, ?)",
+            (interaction.guild.id, forum_channel.id)
+        )
 
-    save_settings(interaction.guild.id, forum_channel.id, panel_channel.id)
-    settings = get_settings(interaction.guild.id)
-    count = settings[2]
+    count, average = get_rating(interaction.guild.id)
 
     embed = discord.Embed(
-        title="Q's Shop | Vouch System",
+        title="Vouches & Reviews",
         description=(
-            "Purchased something from Q's Shop? We'd love to hear about your experience!\n\n"
-            "Press the **⭐ Leave a Vouch** button below and fill out the form. "
-            "Your Discord username will be attached automatically.\n\n"
-            "**Payment method:** GCash only."
+            "Purchased something or used a service?\n"
+            "Click the button below to leave your review and rating!"
         ),
-        color=discord.Color.blurple()
+        color=discord.Color.gold()
     )
-    embed.set_footer(text="Q's Shop • Customer feedback")
-    await panel_channel.send(embed=embed, view=VouchView())
+    embed.add_field(
+        name="⭐ Average Rating",
+        value=f"{average:.2f}/5" if count else "No ratings yet",
+        inline=True
+    )
+    embed.add_field(
+        name="📝 Total Vouches",
+        value=str(count),
+        inline=True
+    )
 
     try:
-        await forum_channel.edit(name=f"⭐️・vouches ({count})")
-    except discord.HTTPException:
-        pass
+        await panel_channel.send(embed=embed, view=VouchPanel())
+        await interaction.response.send_message(
+            "Vouch panel successfully created!",
+            ephemeral=True
+        )
+    except discord.Forbidden:
+        await interaction.response.send_message(
+            "I need permission to send messages and embed links in that channel.",
+            ephemeral=True
+        )
 
-    await interaction.response.send_message(
-        f"✅ Vouch panel posted in {panel_channel.mention}. "
-        f"Submissions will appear in {forum_channel.mention}.",
-        ephemeral=True
-    )
 
 @setup_vouch.error
-async def setup_vouch_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+async def setup_vouch_error(interaction, error):
     if isinstance(error, app_commands.MissingPermissions):
-        message = "You need the **Manage Server** permission to use this command."
-    else:
-        message = "Setup failed. Check that the bot has permission to send messages and manage the forum channel."
-        log.exception("setup_vouch error", exc_info=error)
-    if interaction.response.is_done():
-        await interaction.followup.send(message, ephemeral=True)
-    else:
-        await interaction.response.send_message(message, ephemeral=True)
+        await interaction.response.send_message(
+            "You need Manage Server permission to use this command.",
+            ephemeral=True
+        )
+
+
+@bot.event
+async def on_ready():
+    setup_database()
+    bot.add_view(VouchPanel())
+
+    try:
+        guild_id = os.getenv("GUILD_ID")
+        if guild_id:
+            guild = discord.Object(id=int(guild_id))
+            bot.tree.copy_global_to(guild=guild)
+            await bot.tree.sync(guild=guild)
+        else:
+            await bot.tree.sync()
+    except Exception as error:
+        print("Command sync error:", error)
+
+    print(f"Logged in as {bot.user}")
+
 
 if not TOKEN:
-    raise RuntimeError("Missing DISCORD_TOKEN environment variable.")
+    raise RuntimeError("Please set the DISCORD_TOKEN environment variable.")
+
 bot.run(TOKEN)
